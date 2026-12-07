@@ -23,7 +23,7 @@ final class Classy
     public const DEFAULT_CACHE_SIZE = 5000;
 
     /** The format of a compiled layers file (compileLayers). */
-    private const COMPILED_VERSION = 1;
+    private const COMPILED_VERSION = 2;
 
     /** @var array<string, array{signature: ?array, layer: ?array}> */
     private array $fileCache = [];
@@ -93,7 +93,13 @@ final class Classy
             $sources[$path] = $entry['signature'];
         }
         // Room for component files: a later format version can fill 'components', keyed by path.
-        $compiled = ['version' => self::COMPILED_VERSION, 'layers' => $layers, 'sources' => $sources, 'components' => []];
+        $compiled = [
+            'version' => self::COMPILED_VERSION,
+            'layers' => $layers,
+            'sources' => $sources,
+            'inputs' => self::resolveInputs($basePath, $engineFiles, $defaultFile, $extraFiles),
+            'components' => [],
+        ];
         self::writeAtomically($outputFile, "<?php\n\n// Compiled by Classy::compileLayers(). Do not edit.\n\nreturn ".var_export($compiled, true).";\n");
     }
 
@@ -101,6 +107,9 @@ final class Classy
      * Builds an instance from a file of compileLayers(). It reads no static YAML file and does
      * not check the static source files for edits; see compiledLayersAreStale() for development.
      * $basePath resolves relative classy_files paths; without it they are used as given.
+     *
+     * @throws CompiledLayersUnavailable when the file is missing, unreadable, of another version
+     *                                   or has invalid metadata
      */
     public static function fromCompiledLayers(
         string $compiledFile,
@@ -113,7 +122,7 @@ final class Classy
     ): self {
         $compiled = self::readCompiled($compiledFile);
         if ($compiled === null) {
-            throw new \RuntimeException("Classy::Yaml: {$compiledFile} is not a compiled layers file of this version");
+            throw new CompiledLayersUnavailable("Classy::Yaml: {$compiledFile} is not a readable compiled layers file of this version");
         }
         $classy = new self($basePath ?? '', [], null, [], $reloading, $cacheSize, $tailwindMerge, $warn, $error);
         $classy->compiledLayers = $compiled['layers'];
@@ -123,13 +132,31 @@ final class Classy
 
     /**
      * For development: true when a source file of a compiled layers file was edited, deleted or
-     * created since the compile, or when the compiled file is missing or of another version.
+     * created since the compile, or when the compiled file is missing, unreadable or of another version.
+     *
+     * Pass the layer arguments of compileLayers() to also detect changed inputs (another default
+     * file, extra files, engine files or base path). Without $basePath, the recorded base path
+     * resolves relative paths. With only $compiledFile, the check covers the source signatures only.
+     *
+     * @param list<string> $engineFiles
+     * @param list<string> $extraFiles
      */
-    public static function compiledLayersAreStale(string $compiledFile): bool
-    {
+    public static function compiledLayersAreStale(
+        string $compiledFile,
+        ?string $basePath = null,
+        array $engineFiles = [],
+        ?string $defaultFile = 'config/utility_classes.yml',
+        array $extraFiles = [],
+    ): bool {
         $compiled = self::readCompiled($compiledFile);
         if ($compiled === null) {
             return true;
+        }
+        if (func_num_args() > 1) {
+            $inputs = self::resolveInputs($basePath ?? $compiled['inputs']['basePath'], $engineFiles, $defaultFile, $extraFiles);
+            if ($inputs !== $compiled['inputs']) {
+                return true;
+            }
         }
         foreach ($compiled['sources'] as $path => $signature) {
             if (self::fileSignature((string) $path) !== $signature) {
@@ -288,7 +315,7 @@ final class Classy
     /** @return array<string, mixed>|null */
     private function cachedYamlFile(string $filePath, string $fileType): ?array
     {
-        $path = $this->fullPath($filePath);
+        $path = self::fullPath($this->basePath, $filePath);
         $this->fileCache[$path] ??= $this->loadYamlFile($path, $filePath, $fileType);
 
         return $this->fileCache[$path]['layer'];
@@ -333,24 +360,80 @@ final class Classy
         $this->results->invalidate();
     }
 
-    private function fullPath(string $filePath): string
+    private static function fullPath(string $basePath, string $filePath): string
     {
-        if (str_starts_with($filePath, '/') || $this->basePath === '') {
+        if (str_starts_with($filePath, '/') || $basePath === '') {
             return $filePath;
         }
 
-        return rtrim($this->basePath, '/').'/'.$filePath;
+        return rtrim($basePath, '/').'/'.$filePath;
     }
 
-    /** @return array{version: int, layers: list<array<string, mixed>>, sources: array<string, ?array>, components: array}|null */
+    /**
+     * The layer arguments of compileLayers() with every path resolved against $basePath.
+     * Holds only strings, lists of strings and null, so opcache keeps it in shared memory.
+     *
+     * @param list<string> $engineFiles
+     * @param list<string> $extraFiles
+     * @return array{basePath: string, engineFiles: list<string>, defaultFile: ?string, extraFiles: list<string>}
+     */
+    private static function resolveInputs(string $basePath, array $engineFiles, ?string $defaultFile, array $extraFiles): array
+    {
+        return [
+            'basePath' => $basePath,
+            'engineFiles' => array_values(array_map(static fn (string $path) => self::fullPath($basePath, $path), $engineFiles)),
+            'defaultFile' => $defaultFile !== null ? self::fullPath($basePath, $defaultFile) : null,
+            'extraFiles' => array_values(array_map(static fn (string $path) => self::fullPath($basePath, $path), $extraFiles)),
+        ];
+    }
+
+    /**
+     * The compiled layers file, or null when it is missing, unreadable, of another version or
+     * has invalid metadata.
+     *
+     * @return array{
+     *     version: int,
+     *     layers: list<array<string, mixed>>,
+     *     sources: array<string, ?array>,
+     *     inputs: array{basePath: string, engineFiles: list<string>, defaultFile: ?string, extraFiles: list<string>},
+     *     components: array,
+     * }|null
+     */
     private static function readCompiled(string $compiledFile): ?array
     {
-        if (! is_file($compiledFile)) {
+        if (! is_file($compiledFile) || ! is_readable($compiledFile)) {
             return null;
         }
         $compiled = include $compiledFile;
+        if (! is_array($compiled)
+            || ($compiled['version'] ?? null) !== self::COMPILED_VERSION
+            || ! is_array($compiled['layers'] ?? null)
+            || ! is_array($compiled['sources'] ?? null)
+            || ! is_array($compiled['inputs'] ?? null)) {
+            return null;
+        }
+        $inputs = $compiled['inputs'];
+        $valid = is_string($inputs['basePath'] ?? null)
+            && self::isStringList($inputs['engineFiles'] ?? null)
+            && array_key_exists('defaultFile', $inputs)
+            && ($inputs['defaultFile'] === null || is_string($inputs['defaultFile']))
+            && self::isStringList($inputs['extraFiles'] ?? null);
 
-        return is_array($compiled) && ($compiled['version'] ?? null) === self::COMPILED_VERSION ? $compiled : null;
+        return $valid ? $compiled : null;
+    }
+
+    private static function isStringList(mixed $value): bool
+    {
+        if (! is_array($value) || ! array_is_list($value)) {
+            return false;
+        }
+        foreach ($value as $item) {
+            if (! is_string($item)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static function writeAtomically(string $path, string $contents): void

@@ -20,6 +20,13 @@ final class Lookup
     public const INVALID = "\0classy:invalid";
 
     /**
+     * The key of a compiled leaf: [LEAF => list of classes]. A YAML mapping and a leaf are both
+     * PHP arrays, so the leaf carries this key, which no YAML key starts with. Plain arrays keep
+     * compiled layers free of objects, so opcache can keep a compiled layers file in shared memory.
+     */
+    public const LEAF = "\0classy:leaf";
+
+    /**
      * Collects the lookup key paths and add: values in the order 1.7.2 used:
      * leaf paths first, then the parent paths of each list of values.
      *
@@ -196,13 +203,13 @@ final class Lookup
      */
     private static function classesOf(mixed $value): ?array
     {
-        return $value instanceof ClassList && $value->classes !== [] ? $value->classes : null;
+        return is_array($value) && isset($value[self::LEAF]) && $value[self::LEAF] !== [] ? $value[self::LEAF] : null;
     }
 
-    /** A compiled YAML mapping. Compiled leaves are ClassList objects, never arrays. */
+    /** A compiled YAML mapping: an array that is not a compiled leaf. */
     private static function isHashNode(mixed $node): bool
     {
-        return is_array($node);
+        return is_array($node) && ! isset($node[self::LEAF]);
     }
 
     /** A Ruby Hash argument: a PHP array that is not a list. */

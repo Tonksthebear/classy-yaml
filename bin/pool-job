@@ -4,6 +4,11 @@
 #   jobq run --needs linux --dirty -- bin/pool-job bundle exec rake test
 #   jobq run --needs linux --dirty -- bin/pool-job php test/conformance/classy/run.php
 #
+# POOL_PHP_BUILD picks the static-php.dev build: "common" (the default, used by every check and test)
+# or "bulk", which has opcache, for the PHP benchmark only:
+#
+#   jobq run --needs linux --dirty -- env POOL_PHP_BUILD=bulk bin/pool-job php -d opcache.enable_cli=1 bench/php_compiled_layers.php
+#
 # From .pool.toml: TMPDIR, BUNDLE_PATH (a cache shared by the gem's jobs on a node) and CI.
 #
 # In order: the gems, PHP and composer.phar (each downloaded once into the cache), the Composer
@@ -13,6 +18,11 @@ set -euo pipefail
 
 PHP_VERSION=8.4.15
 COMPOSER_VERSION=2.11.3
+PHP_BUILD=${POOL_PHP_BUILD:-common}
+case "$PHP_BUILD" in
+  common | bulk) ;;
+  *) echo "pool-job: POOL_PHP_BUILD must be common or bulk, got $PHP_BUILD" >&2; exit 64 ;;
+esac
 
 (( $# )) || { echo "usage: bin/pool-job <command and args...>" >&2; exit 64; }
 [ -n "${BUNDLE_PATH:-}" ] || { echo "pool-job: BUNDLE_PATH is not set (.pool.toml environment)" >&2; exit 64; }
@@ -26,13 +36,15 @@ flock "$BUNDLE_PATH/.install.lock" sh -c 'bundle check > /dev/null || bundle ins
 
 # 2. PHP (a static build from static-php.dev) and composer.phar, in directories named with their versions.
 cache="$BUNDLE_PATH/php"
+# The common build keeps its directory name; another build gets its own directory beside it.
 php_dir="$cache/php-$PHP_VERSION"
+[ "$PHP_BUILD" = common ] || php_dir="$php_dir-$PHP_BUILD"
 composer="$cache/composer-$COMPOSER_VERSION/composer.phar"
 mkdir -p "$cache"
 (
   flock 9
   if [ ! -x "$php_dir/php" ]; then
-    archive="https://dl.static-php.dev/static-php-cli/common/php-$PHP_VERSION-cli-linux-$(uname -m).tar.gz"
+    archive="https://dl.static-php.dev/static-php-cli/$PHP_BUILD/php-$PHP_VERSION-cli-linux-$(uname -m).tar.gz"
     echo "pool-job: downloading $archive"
     rm -rf "$php_dir.partial" && mkdir -p "$php_dir.partial"
     curl -fsSL "$archive" | tar xz -C "$php_dir.partial"

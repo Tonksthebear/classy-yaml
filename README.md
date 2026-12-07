@@ -165,7 +165,25 @@ Classy YAML needs no configuration for its caches. The railtie chooses their beh
 
 ## PHP
 
-Classy for PHP (`composer require tonksthebear/classy-yaml`) is a framework-free port: `new Classy(basePath: ..., engineFiles: [...], defaultFile: ..., extraFiles: [...])` and `$classy->yass(['btn' => 'primary'])`.
+Classy for PHP is a framework-free port: `new Classy(basePath: ..., engineFiles: [...], defaultFile: ..., extraFiles: [...])` and `$classy->yass(['btn' => 'primary'])`.
+
+### Installation
+
+The package is not on Packagist. Add this repository to the `repositories` of your app's `composer.json`:
+
+```json
+{
+    "repositories": [
+        { "type": "vcs", "url": "https://github.com/Tonksthebear/classy-yaml" }
+    ]
+}
+```
+
+Then install it. Composer takes the version from the git tag (`v1.8.0` and later):
+
+```bash
+composer require tonksthebear/classy-yaml:^1.8
+```
 
 ### Compiled layers
 
@@ -203,7 +221,7 @@ if (Classy::compiledLayersAreStale($compiledFile)) {
 }
 ```
 
-`compiledLayersAreStale()` returns true when a source file was edited, deleted or created after the compile, and when the compiled file is missing. Production code does not call it.
+`compiledLayersAreStale()` returns true when a source file was edited, deleted or created after the compile, and when the compiled file is missing or of another format version. Production code does not call it.
 
 ### TailwindMerge setup cost
 

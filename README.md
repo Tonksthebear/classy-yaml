@@ -213,15 +213,29 @@ $classy = Classy::fromCompiledLayers(
 
 - Component files (`classy_files:` arguments) still load at runtime. With `reloading: true`, `filesMayHaveChanged()` reloads an edited component file and keeps the compiled layers.
 - `resetCaches()` keeps the compiled layers.
-- The compiled file records the signature (mtime, ctime, size, inode, device) of each source file, or `null` for a missing file. In development, recompile when a source changed:
+- The compiled file records the signature (mtime, ctime, size, inode, device) of each source file, or `null` for a missing file. It also records the layer arguments of the compile (the base path, and the engine, default and extra files resolved against it). In development, pass the same layer arguments to `compiledLayersAreStale()` and recompile when it returns true:
 
 ```php
-if (Classy::compiledLayersAreStale($compiledFile)) {
-    Classy::compileLayers($compiledFile, basePath: $app /* , same layer arguments */);
+$layers = [
+    'basePath' => $app,
+    'engineFiles' => [$vendor.'/ui-kit/classes.yml'],
+    'defaultFile' => 'config/utility_classes.yml',
+    'extraFiles' => ['config/forms.yml'],
+];
+if (Classy::compiledLayersAreStale($compiledFile, ...$layers)) {
+    Classy::compileLayers($compiledFile, ...$layers);
 }
 ```
 
-`compiledLayersAreStale()` returns true when a source file was edited, deleted or created after the compile, and when the compiled file is missing or of another format version. Production code does not call it.
+`compiledLayersAreStale()` returns true when:
+
+- a source file was edited, deleted or created after the compile,
+- a layer argument differs from the compile (another default file, a `null` default file, extra or engine files added, removed or in another order, or another base path),
+- the compiled file is missing, unreadable, of another format version, or has invalid metadata.
+
+The layer arguments take the same names and defaults as `compileLayers()`. Without `basePath`, the base path recorded at the compile resolves relative paths. With only `$compiledFile`, `compiledLayersAreStale()` checks the source signatures only and ignores changed layer arguments. Production code does not call it.
+
+`Classy::fromCompiledLayers()` throws `Tonksthebear\ClassyYaml\CompiledLayersUnavailable`, which extends `\RuntimeException`, when the compiled file is missing, unreadable, of another format version, or has invalid metadata. A file of an earlier format version (for example from an earlier release) is stale: compile it again. `compileLayers()` throws a plain `\RuntimeException` when it cannot write the file.
 
 ### TailwindMerge setup cost
 

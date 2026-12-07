@@ -11,6 +11,7 @@ declare(strict_types=1);
 require __DIR__.'/../../../vendor/autoload.php';
 
 use Tonksthebear\ClassyYaml\Classy;
+use Tonksthebear\ClassyYaml\CompiledLayersUnavailable;
 use Tonksthebear\ClassyYaml\InvalidKeyError;
 
 final class TestFailure extends \RuntimeException
@@ -92,6 +93,35 @@ function compiledFixture(array $files = STATIC_FILES, array $extraFiles = ['conf
     );
 
     return [$dir, $compiled];
+}
+
+/** The exception that fromCompiledLayers() throws for $compiled, or null. */
+function loadFailure(string $compiled): ?\Throwable
+{
+    try {
+        Classy::fromCompiledLayers($compiled);
+    } catch (\Throwable $e) {
+        return $e;
+    }
+
+    return null;
+}
+
+function assertUnavailable(string $compiled, string $message): void
+{
+    $e = loadFailure($compiled);
+    check($e instanceof CompiledLayersUnavailable, $message.' fromCompiledLayers throws CompiledLayersUnavailable, got '.($e === null ? 'no exception' : get_class($e)));
+    check($e instanceof \RuntimeException, $message.' CompiledLayersUnavailable is a RuntimeException');
+}
+
+/** Rewrites the compiled file with $change applied to its array. */
+function rewriteCompiled(string $compiled, callable $change): void
+{
+    $data = $change(include $compiled);
+    write($compiled, "<?php\n\nreturn ".var_export($data, true).";\n");
+    if (function_exists('opcache_invalidate')) {
+        @opcache_invalidate($compiled, true);
+    }
 }
 
 function removeStaticSources(string $dir): void
@@ -251,6 +281,7 @@ $tests['atomic write leaves no temporary file; a failed rename removes it'] = fu
         try {
             Classy::compileLayers($target, basePath: $dir, engineFiles: ["$dir/engine/engine.yml"]);
         } catch (\RuntimeException $e) {
+            same(\RuntimeException::class, get_class($e), 'a failed write throws a plain RuntimeException:');
             $threw = str_contains($e->getMessage(), 'cannot rename');
         }
         check($threw, 'compileLayers throws when rename() fails');
@@ -321,6 +352,180 @@ $tests['YAML-backed reloading still works; resetCaches keeps compiled layers'] =
         same('rounded border', $classy->yass('card'));
         same([], fileCache($classy));
     } finally {
+        removeTree($dir);
+    }
+};
+
+$tests['input check: each changed input makes the compiled file stale'] = function () {
+    [$dir, $compiled] = compiledFixture();
+    $engine = "$dir/engine/engine.yml";
+    try {
+        $same = ['basePath' => $dir, 'engineFiles' => [$engine], 'defaultFile' => 'config/utility_classes.yml', 'extraFiles' => ['config/extra.yml']];
+        same(false, Classy::compiledLayersAreStale($compiled, ...$same), 'unchanged inputs:');
+        same(false, Classy::compiledLayersAreStale($compiled, $dir, [$engine], 'config/utility_classes.yml', ['config/extra.yml']), 'unchanged positional inputs:');
+        same(false, Classy::compiledLayersAreStale($compiled, ...[...$same, 'defaultFile' => "$dir/config/utility_classes.yml"]), 'the same default file as an absolute path:');
+
+        write("$dir/config/other.yml", "other: \"x\"\n");
+        $changes = [
+            'defaultFile changed' => ['defaultFile' => 'config/other.yml'],
+            'defaultFile null' => ['defaultFile' => null],
+            'extraFiles added' => ['extraFiles' => ['config/extra.yml', 'config/other.yml']],
+            'extraFiles removed' => ['extraFiles' => []],
+            'extraFiles changed' => ['extraFiles' => ['config/other.yml']],
+            'engineFiles added' => ['engineFiles' => [$engine, "$dir/config/other.yml"]],
+            'engineFiles removed' => ['engineFiles' => []],
+            'basePath changed' => ['basePath' => "$dir/compiled"],
+        ];
+        foreach ($changes as $label => $change) {
+            same(true, Classy::compiledLayersAreStale($compiled, ...[...$same, ...$change]), "$label:");
+        }
+
+        // Changed list order.
+        Classy::compileLayers($compiled, basePath: $dir, engineFiles: [$engine, "$dir/config/other.yml"], extraFiles: ['config/extra.yml', 'config/other.yml']);
+        $ordered = ['basePath' => $dir, 'engineFiles' => [$engine, "$dir/config/other.yml"], 'extraFiles' => ['config/extra.yml', 'config/other.yml']];
+        same(false, Classy::compiledLayersAreStale($compiled, ...$ordered), 'recompiled with two files in each list:');
+        same(true, Classy::compiledLayersAreStale($compiled, ...[...$ordered, 'engineFiles' => ["$dir/config/other.yml", $engine]]), 'engineFiles reordered:');
+        same(true, Classy::compiledLayersAreStale($compiled, ...[...$ordered, 'extraFiles' => ['config/other.yml', 'config/extra.yml']]), 'extraFiles reordered:');
+
+        // A compile with defaultFile: null records null.
+        Classy::compileLayers($compiled, basePath: $dir, engineFiles: [$engine], defaultFile: null);
+        same(false, Classy::compiledLayersAreStale($compiled, basePath: $dir, engineFiles: [$engine], defaultFile: null), 'compiled and checked with defaultFile null:');
+        same(true, Classy::compiledLayersAreStale($compiled, basePath: $dir, engineFiles: [$engine]), 'compiled with defaultFile null, checked with the default:');
+    } finally {
+        removeTree($dir);
+    }
+};
+
+$tests['input check: without basePath, the recorded basePath resolves relative paths'] = function () {
+    [$dir, $compiled] = compiledFixture();
+    try {
+        same(false, Classy::compiledLayersAreStale(
+            $compiled,
+            engineFiles: ['engine/engine.yml'],
+            defaultFile: 'config/utility_classes.yml',
+            extraFiles: ['config/extra.yml'],
+        ), 'relative paths against the recorded basePath:');
+        same(false, Classy::compiledLayersAreStale(
+            $compiled,
+            engineFiles: ["$dir/engine/engine.yml"],
+            extraFiles: ["$dir/config/extra.yml"],
+        ), 'absolute paths and the default defaultFile:');
+        same(true, Classy::compiledLayersAreStale($compiled, engineFiles: ['engine/engine.yml']), 'extraFiles omitted:');
+    } finally {
+        removeTree($dir);
+    }
+};
+
+$tests['input check: with only the compiled file, only the source signatures count'] = function () {
+    [$dir, $compiled] = compiledFixture(extraFiles: []);
+    try {
+        // compiled without extra files; a check with extra files reports stale, a single-argument check does not
+        same(true, Classy::compiledLayersAreStale($compiled, basePath: $dir, engineFiles: ["$dir/engine/engine.yml"], extraFiles: ['config/extra.yml']), 'with input arguments:');
+        same(false, Classy::compiledLayersAreStale($compiled), 'with only the compiled file:');
+        write("$dir/config/utility_classes.yml", "card: \"edited and longer\"\n");
+        same(true, Classy::compiledLayersAreStale($compiled), 'with only the compiled file after an edit:');
+        same(true, Classy::compiledLayersAreStale($compiled, basePath: $dir, engineFiles: ["$dir/engine/engine.yml"]), 'unchanged inputs after an edit:');
+    } finally {
+        removeTree($dir);
+    }
+};
+
+$tests['unavailable: missing, version-1 and invalid-metadata compiled files'] = function () {
+    [$dir, $compiled] = compiledFixture();
+    try {
+        $missing = "$dir/compiled/missing.php";
+        same(true, Classy::compiledLayersAreStale($missing), 'missing:');
+        assertUnavailable($missing, 'missing:');
+
+        $original = include $compiled;
+        $variants = [
+            'version 1' => function (array $c) {
+                $c['version'] = 1;
+                unset($c['inputs']);
+
+                return $c;
+            },
+            'inputs missing' => function (array $c) {
+                unset($c['inputs']);
+
+                return $c;
+            },
+            'inputs not an array' => fn (array $c) => [...$c, 'inputs' => 'x'],
+            'basePath missing' => function (array $c) {
+                unset($c['inputs']['basePath']);
+
+                return $c;
+            },
+            'basePath not a string' => function (array $c) {
+                $c['inputs']['basePath'] = 42;
+
+                return $c;
+            },
+            'engineFiles not a list' => function (array $c) {
+                $c['inputs']['engineFiles'] = ['a' => 'x'];
+
+                return $c;
+            },
+            'engineFiles with a non-string' => function (array $c) {
+                $c['inputs']['engineFiles'] = [1];
+
+                return $c;
+            },
+            'defaultFile missing' => function (array $c) {
+                unset($c['inputs']['defaultFile']);
+
+                return $c;
+            },
+            'defaultFile not a string' => function (array $c) {
+                $c['inputs']['defaultFile'] = false;
+
+                return $c;
+            },
+            'extraFiles missing' => function (array $c) {
+                unset($c['inputs']['extraFiles']);
+
+                return $c;
+            },
+            'layers not an array' => fn (array $c) => [...$c, 'layers' => null],
+            'sources missing' => function (array $c) {
+                unset($c['sources']);
+
+                return $c;
+            },
+        ];
+        foreach ($variants as $label => $change) {
+            rewriteCompiled($compiled, fn () => $change($original));
+            same(true, Classy::compiledLayersAreStale($compiled), "$label, without input arguments:");
+            same(true, Classy::compiledLayersAreStale($compiled, basePath: $dir, engineFiles: ["$dir/engine/engine.yml"], extraFiles: ['config/extra.yml']), "$label, with input arguments:");
+            assertUnavailable($compiled, "$label:");
+        }
+
+        rewriteCompiled($compiled, fn () => $original);
+        same(false, Classy::compiledLayersAreStale($compiled), 'restored:');
+        same('text-xs', Classy::fromCompiledLayers($compiled, tailwindMerge: false)->yass('badge'), 'restored:');
+    } finally {
+        removeTree($dir);
+    }
+};
+
+$tests['unavailable: an unreadable compiled file'] = function () {
+    [$dir, $compiled] = compiledFixture();
+    try {
+        chmod($compiled, 0000);
+        clearstatcache(true, $compiled);
+        if (is_readable($compiled)) {
+            if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+                echo "        (skipped: root can read a file with mode 0000)\n";
+
+                return;
+            }
+            throw new TestFailure('the compiled file is readable after chmod 0000');
+        }
+        same(true, Classy::compiledLayersAreStale($compiled), 'unreadable:');
+        same(true, Classy::compiledLayersAreStale($compiled, basePath: $dir, engineFiles: ["$dir/engine/engine.yml"], extraFiles: ['config/extra.yml']), 'unreadable, with input arguments:');
+        assertUnavailable($compiled, 'unreadable:');
+    } finally {
+        @chmod($compiled, 0644);
         removeTree($dir);
     }
 };

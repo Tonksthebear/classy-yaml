@@ -22,11 +22,17 @@ final class Classy
 {
     public const DEFAULT_CACHE_SIZE = 5000;
 
+    /** The format of a compiled layers file (compileLayers). */
+    private const COMPILED_VERSION = 1;
+
     /** @var array<string, array{signature: ?array, layer: ?array}> */
     private array $fileCache = [];
 
     /** @var list<array<string, mixed>>|null */
     private ?array $staticLayers = null;
+
+    /** @var list<array<string, mixed>>|null static layers from a compiled layers file; never reset */
+    private ?array $compiledLayers = null;
 
     private ResultCache $results;
 
@@ -60,6 +66,78 @@ final class Classy
         $this->results = new ResultCache($cacheSize);
         $this->warn = $warn !== null ? \Closure::fromCallable($warn) : static fn (InvalidKeyError $e) => trigger_error($e->getMessage(), E_USER_WARNING);
         $this->error = $error !== null ? \Closure::fromCallable($error) : static fn (string $message) => trigger_error($message, E_USER_WARNING);
+    }
+
+    /**
+     * Compiles the static layers (engine files, the default file, extra files) into one PHP file,
+     * for example at deploy time. Takes the same layer arguments as the constructor. The file
+     * returns plain arrays only, so opcache keeps it in shared memory. Load it with
+     * fromCompiledLayers(). The write is atomic: a temporary file in the same directory, then rename().
+     *
+     * @param list<string> $engineFiles
+     * @param list<string> $extraFiles
+     * @throws \RuntimeException when the file cannot be written
+     */
+    public static function compileLayers(
+        string $outputFile,
+        string $basePath,
+        array $engineFiles = [],
+        ?string $defaultFile = 'config/utility_classes.yml',
+        array $extraFiles = [],
+        ?callable $error = null,
+    ): void {
+        $classy = new self($basePath, $engineFiles, $defaultFile, $extraFiles, error: $error);
+        $layers = $classy->staticLayers();
+        $sources = [];
+        foreach ($classy->fileCache as $path => $entry) {
+            $sources[$path] = $entry['signature'];
+        }
+        // Room for component files: a later format version can fill 'components', keyed by path.
+        $compiled = ['version' => self::COMPILED_VERSION, 'layers' => $layers, 'sources' => $sources, 'components' => []];
+        self::writeAtomically($outputFile, "<?php\n\n// Compiled by Classy::compileLayers(). Do not edit.\n\nreturn ".var_export($compiled, true).";\n");
+    }
+
+    /**
+     * Builds an instance from a file of compileLayers(). It reads no static YAML file and does
+     * not check the static source files for edits; see compiledLayersAreStale() for development.
+     * $basePath resolves relative classy_files paths; without it they are used as given.
+     */
+    public static function fromCompiledLayers(
+        string $compiledFile,
+        ?string $basePath = null,
+        bool $reloading = false,
+        int $cacheSize = self::DEFAULT_CACHE_SIZE,
+        bool $tailwindMerge = true,
+        ?callable $warn = null,
+        ?callable $error = null,
+    ): self {
+        $compiled = self::readCompiled($compiledFile);
+        if ($compiled === null) {
+            throw new \RuntimeException("Classy::Yaml: {$compiledFile} is not a compiled layers file of this version");
+        }
+        $classy = new self($basePath ?? '', [], null, [], $reloading, $cacheSize, $tailwindMerge, $warn, $error);
+        $classy->compiledLayers = $compiled['layers'];
+
+        return $classy;
+    }
+
+    /**
+     * For development: true when a source file of a compiled layers file was edited, deleted or
+     * created since the compile, or when the compiled file is missing or of another version.
+     */
+    public static function compiledLayersAreStale(string $compiledFile): bool
+    {
+        $compiled = self::readCompiled($compiledFile);
+        if ($compiled === null) {
+            return true;
+        }
+        foreach ($compiled['sources'] as $path => $signature) {
+            if (self::fileSignature((string) $path) !== $signature) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** yass(*args): the classes for the arguments, as one space-separated string. */
@@ -187,6 +265,9 @@ final class Classy
     /** @return list<array<string, mixed>> */
     private function staticLayers(): array
     {
+        if ($this->compiledLayers !== null) {
+            return $this->compiledLayers;
+        }
         if ($this->staticLayers !== null) {
             return $this->staticLayers;
         }
@@ -254,7 +335,48 @@ final class Classy
 
     private function fullPath(string $filePath): string
     {
-        return str_starts_with($filePath, '/') ? $filePath : rtrim($this->basePath, '/').'/'.$filePath;
+        if (str_starts_with($filePath, '/') || $this->basePath === '') {
+            return $filePath;
+        }
+
+        return rtrim($this->basePath, '/').'/'.$filePath;
+    }
+
+    /** @return array{version: int, layers: list<array<string, mixed>>, sources: array<string, ?array>, components: array}|null */
+    private static function readCompiled(string $compiledFile): ?array
+    {
+        if (! is_file($compiledFile)) {
+            return null;
+        }
+        $compiled = include $compiledFile;
+
+        return is_array($compiled) && ($compiled['version'] ?? null) === self::COMPILED_VERSION ? $compiled : null;
+    }
+
+    private static function writeAtomically(string $path, string $contents): void
+    {
+        $temporary = dirname($path).'/.'.basename($path).'.'.bin2hex(random_bytes(6)).'.tmp';
+        try {
+            $handle = @fopen($temporary, 'x');
+            if ($handle === false) {
+                throw new \RuntimeException("Classy::Yaml: cannot create {$temporary}: ".(error_get_last()['message'] ?? 'unknown error'));
+            }
+            $written = @fwrite($handle, $contents);
+            fclose($handle);
+            if ($written !== strlen($contents)) {
+                throw new \RuntimeException("Classy::Yaml: cannot write {$temporary}");
+            }
+            if (! @rename($temporary, $path)) {
+                throw new \RuntimeException("Classy::Yaml: cannot rename {$temporary} to {$path}: ".(error_get_last()['message'] ?? 'unknown error'));
+            }
+        } catch (\Throwable $e) {
+            @unlink($temporary);
+
+            throw $e;
+        }
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($path, true);
+        }
     }
 
     /** mtime, ctime, size, inode and device, as Classy's file_signature; null for a missing file. */
@@ -270,8 +392,9 @@ final class Classy
     }
 
     /**
-     * Turns parsed YAML into lookup data: a string becomes its classes, a list its flattened
-     * classes. Other values stay as they are and give no classes.
+     * Turns parsed YAML into lookup data: a string becomes a leaf of its classes, a list a leaf of
+     * its flattened classes (a leaf is [Lookup::LEAF => classes]). Other values stay as they are
+     * and give no classes. The result holds only arrays and scalars.
      */
     public static function compile(mixed $value): mixed
     {
@@ -284,7 +407,7 @@ final class Classy
             return $compiled;
         }
         if (is_string($value)) {
-            return new ClassList(self::splitClasses($value));
+            return [Lookup::LEAF => self::splitClasses($value)];
         }
         if (is_array($value)) {
             $classes = [];
@@ -295,7 +418,7 @@ final class Classy
                 }
             }
 
-            return new ClassList($classes);
+            return [Lookup::LEAF => $classes];
         }
 
         return $value;

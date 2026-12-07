@@ -163,6 +163,52 @@ Classy YAML needs no configuration for its caches. The railtie chooses their beh
 | `override_tag_helpers` | `false` | Automatically process class symbols/hashes in Rails tag helpers |
 | `cache_size` | `5000` | Maximum number of cached `yass` results; `0` turns the result cache off |
 
+## PHP
+
+Classy for PHP (`composer require tonksthebear/classy-yaml`) is a framework-free port: `new Classy(basePath: ..., engineFiles: [...], defaultFile: ..., extraFiles: [...])` and `$classy->yass(['btn' => 'primary'])`.
+
+### Compiled layers
+
+Without a compiled file, each PHP-FPM request parses and compiles the static YAML layers (engine, default and extra files) again. Compile them once, for example at deploy time, into a PHP file that returns plain arrays. Opcache keeps that array in shared memory.
+
+```php
+use Tonksthebear\ClassyYaml\Classy;
+
+// Deploy step: takes the same layer arguments as the constructor. Writes atomically.
+Classy::compileLayers(
+    $app.'/bootstrap/cache/classy_layers.php',
+    basePath: $app,
+    engineFiles: [$vendor.'/ui-kit/classes.yml'],
+    defaultFile: 'config/utility_classes.yml',
+    extraFiles: ['config/forms.yml'],
+);
+
+// Each request or worker: reads no static YAML file and does not stat the sources.
+$classy = Classy::fromCompiledLayers(
+    $app.'/bootstrap/cache/classy_layers.php',
+    basePath: $app, // resolves relative classy_files paths
+    reloading: false,
+    cacheSize: 5000,
+    tailwindMerge: true,
+);
+```
+
+- Component files (`classy_files:` arguments) still load at runtime. With `reloading: true`, `filesMayHaveChanged()` reloads an edited component file and keeps the compiled layers.
+- `resetCaches()` keeps the compiled layers.
+- The compiled file records the signature (mtime, ctime, size, inode, device) of each source file, or `null` for a missing file. In development, recompile when a source changed:
+
+```php
+if (Classy::compiledLayersAreStale($compiledFile)) {
+    Classy::compileLayers($compiledFile, basePath: $app /* , same layer arguments */);
+}
+```
+
+`compiledLayersAreStale()` returns true when a source file was edited, deleted or created after the compile, and when the compiled file is missing. Production code does not call it.
+
+### TailwindMerge setup cost
+
+`tales-from-a-dev/tailwind-merge-php` already ships a precompiled default class map and builds its default merger once per process. Its constructor accepts a PSR-16 `CacheInterface`, but that cache stores merge results, not the merger's configuration, so it does not remove the setup cost of the first merger in a process. Classy for PHP therefore passes no cache. With `tailwindMerge: true`, `warm()` builds the merger ahead of the first request in a long-running worker.
+
 ## Contributing
 
 Bug reports and pull requests are welcome on GitHub at https://github.com/Tonksthebear/classy-yaml. This project is intended to be a safe, welcoming space for collaboration, and contributors are expected to adhere to the [code of conduct](CODE_OF_CONDUCT.md).

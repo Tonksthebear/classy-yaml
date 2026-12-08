@@ -228,9 +228,10 @@ class Classy::YamlPerformanceTest < ActiveSupport::TestCase
     Thread.new { Rails.application.reloader.reload! }.join
     assert_equal "px-12", @helper.yass(:single)
 
-    File.write(@component_path, "single: px-14\n")
+    # A different size makes the edit visible even when the timestamps do not change.
+    File.write(@component_path, "single: px-140\n")
     Rails.application.reloader.prepare!
-    assert_equal "px-14", @helper.yass(:single)
+    assert_equal "px-140", @helper.yass(:single)
   end
 
   test "with classes cached a request, a job and a reload check no files" do

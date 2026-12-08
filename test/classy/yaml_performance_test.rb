@@ -228,9 +228,10 @@ class Classy::YamlPerformanceTest < ActiveSupport::TestCase
     Thread.new { Rails.application.reloader.reload! }.join
     assert_equal "px-12", @helper.yass(:single)
 
-    File.write(@component_path, "single: px-14\n")
+    # A different size makes the edit visible even when the timestamps do not change.
+    File.write(@component_path, "single: px-140\n")
     Rails.application.reloader.prepare!
-    assert_equal "px-14", @helper.yass(:single)
+    assert_equal "px-140", @helper.yass(:single)
   end
 
   test "with classes cached a request, a job and a reload check no files" do
@@ -266,7 +267,8 @@ class Classy::YamlPerformanceTest < ActiveSupport::TestCase
     trace = TracePoint.new(:c_call) { |event| lookups += 1 if event.method_id == :const_source_location }
     trace.enable { 3.times { assert_same first, Classy::Yaml.component_classy_files(component) } }
     assert_equal 0, lookups
-    assert_equal File.join(__dir__, "yaml_performance_test.yml"), first.first
+    # The source location is relative when the test file is loaded by a relative path.
+    assert_equal File.join(__dir__, "yaml_performance_test.yml"), File.expand_path(first.first)
   end
 
   test "warm parses the YAML and builds the merger before the first call" do
